@@ -2,8 +2,9 @@
 
 Open5GS's SMF connects here. It asks for data when a phone connects, reports what
 was used, and asks again. Its MME may connect too, so that we can disconnect
-phones: Open5GS never tells a phone that its data session has ended. Tested
-against Open5GS 2.8, which charges this way for 4G connections only.
+4G phones: Open5GS never tells them that a data session has ended. For 5G phones
+we ask its AMF. Tested against Open5GS 2.8, which charges this way for 4G; for 5G
+it needs the patch in the open5gs folder.
 """
 import ipaddress
 import json
@@ -20,6 +21,7 @@ import threading
 import time
 
 from . import diameter as d
+from . import h2
 from .diameter import Avps, avp
 from .store import CarrierError
 
@@ -115,7 +117,7 @@ class Charging:
 class GyServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = daemon_threads = True
 
-    def __init__(self, address, charging, identity, realm, smfs, mmes=()):
+    def __init__(self, address, charging, identity, realm, smfs, mmes=(), amfs=()):
         if not smfs:
             raise ValueError("name at least one SMF, such as smf.localdomain")
         if ":" in address[0]:
@@ -123,19 +125,30 @@ class GyServer(socketserver.ThreadingTCPServer):
         self.charging, self.identity, self.realm = charging, identity, realm
         self.smfs, self.mmes = {p.lower() for p in smfs}, {p.lower() for p in mmes}
         self.connected = {}   # MME name -> its connection
+        self.amfs = list(amfs)   # (host, port) of each AMF's web interface
         self.started = int(time.time())
         super().__init__(address, Connection)
 
     def disconnect(self, imsi, rejoin):
-        """Have a phone leave the network. False if no MME could be asked, so try later."""
-        asked = False
+        """Have a phone leave the network. False if part of the network could not be asked, so try later."""
+        asked = not self.mmes
         for mme in list(self.connected.values()):
             try:
                 mme.cancel_location(imsi, rejoin)
                 asked = True
             except OSError as e:
                 log.warning("could not reach %s: %s", mme.peer, e)
-        return asked or not self.mmes
+        for amf in self.amfs:
+            reason = "REREGISTRATION_REQUIRED" if rejoin else "SUBSCRIPTION_WITHDRAWN"
+            body = json.dumps({"deregReason": reason, "accessType": "3GPP_ACCESS"}).encode()
+            try:
+                code = h2.post_json(amf, f"/namf-callback/v1/imsi-{imsi}/dereg-notify", body)
+                if code != 404:   # 404: this phone is not on 5G
+                    log.info("AMF answered %s about SIM ending %s", code, imsi[-4:])
+            except OSError as e:
+                log.warning("could not reach the AMF at %s:%s: %s", *amf, e)
+                asked = False
+        return asked
 
 
 class Connection(socketserver.BaseRequestHandler):
@@ -178,7 +191,10 @@ class Connection(socketserver.BaseRequestHandler):
         if not flags & d.REQUEST:
             imsi = self.asked.pop(hop, None)
             if imsi:
-                log.info("%s answered %s about SIM ending %s", self.peer, Avps.parse(body).number(268), imsi[-4:])
+                answer = Avps.parse(body)
+                code = answer.number(268) or answer.group(297).number(298)
+                if code != 5001:   # 5001: this phone is not on its network
+                    log.info("%s answered %s about SIM ending %s", self.peer, code, imsi[-4:])
             return True
         me = [avp(264, self.server.identity), avp(296, self.server.realm)]
 

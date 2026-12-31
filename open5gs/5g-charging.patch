@@ -1,0 +1,390 @@
+diff --git a/src/smf/context.c b/src/smf/context.c
+index a153b1f..b28a0fe 100644
+--- a/src/smf/context.c
++++ b/src/smf/context.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "context.h"
++#include "fd-path.h"
+ #include "gtp-path.h"
+ #include "pfcp-path.h"
+ 
+@@ -2365,6 +2366,10 @@ void smf_sess_remove(smf_sess_t *sess)
+             sess->ipv4 ? OGS_INET_NTOP(&sess->ipv4->addr, buf1) : "",
+             sess->ipv6 ? OGS_INET6_NTOP(&sess->ipv6->addr, buf2) : "");
+ 
++    /* EPC sessions have terminated Gy in their state machine by now. */
++    if (!sess->epc)
++        smf_gy_terminate_5gc_session(sess);
++
+     if (sess->replacement_create)
+         discard_replacement_create(sess->replacement_create);
+ 
+diff --git a/src/smf/context.h b/src/smf/context.h
+index 1fc445c..3271573 100644
+--- a/src/smf/context.h
++++ b/src/smf/context.h
+@@ -315,6 +315,7 @@ typedef struct smf_sess_s {
+         bool gx_ccr_init_in_flight; /* Waiting for Gx CCA */
+         uint32_t gx_cca_init_err; /* Gx CCA RXed error code */
+         bool gy_ccr_init_in_flight; /* Waiting for Gy CCA */
++        ogs_pool_id_t gy_stream_id; /* 5GC: SBI stream kept until Gy CCA */
+         uint32_t gy_cca_init_err; /* Gy CCA RXed error code */
+         bool s6b_aar_in_flight; /* Waiting for S6B AAR */
+         uint32_t s6b_aaa_err; /* S6B AAA RXed error code */
+diff --git a/src/smf/fd-path.h b/src/smf/fd-path.h
+index 773225b..fea9511 100644
+--- a/src/smf/fd-path.h
++++ b/src/smf/fd-path.h
+@@ -42,6 +42,7 @@ void smf_gx_send_ccr(smf_sess_t *sess, ogs_pool_id_t xact_id,
+         uint32_t cc_request_type);
+ void smf_gy_send_ccr(smf_sess_t *sess, ogs_pool_id_t xact_id,
+         uint32_t cc_request_type);
++void smf_gy_terminate_5gc_session(smf_sess_t *sess);
+ 
+ void smf_s6b_send_aar(smf_sess_t *sess, ogs_gtp_xact_t *xact);
+ void smf_s6b_send_str(smf_sess_t *sess, ogs_gtp_xact_t *xact, uint32_t cause);
+diff --git a/src/smf/gsm-sm.c b/src/smf/gsm-sm.c
+index e226a29..95412f8 100644
+--- a/src/smf/gsm-sm.c
++++ b/src/smf/gsm-sm.c
+@@ -1144,6 +1144,32 @@ void smf_gsm_state_wait_pfcp_establishment(ogs_fsm_t *s, smf_event_t *e)
+     case OGS_FSM_ENTRY_SIG:
+         break;
+ 
++    case SMF_EVT_GY_MESSAGE:
++        /* 5GC only: EPC has finished with Gy before it enters this state. */
++        ogs_assert(e->gy_message);
++        if (sess->epc || !sess->sm_data.gy_ccr_init_in_flight ||
++            e->gy_message->cc_request_type !=
++                OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST) {
++            ogs_error("Unexpected Gy message");
++            break;
++        }
++        sess->sm_data.gy_ccr_init_in_flight = false;
++        sess->sm_data.gy_session_created =
++            e->gy_message->result_code == ER_DIAMETER_SUCCESS;
++
++        if (smf_gy_handle_cca_initial_request(sess, e->gy_message, NULL) !=
++                ER_DIAMETER_SUCCESS) {
++            OGS_FSM_TRAN(s, smf_gsm_state_5gc_n1_n2_reject);
++            break;
++        }
++
++        if (sess->sm_data.gy_stream_id >= OGS_MIN_POOL_ID &&
++                sess->sm_data.gy_stream_id <= OGS_MAX_POOL_ID)
++            stream = ogs_sbi_stream_find_by_id(sess->sm_data.gy_stream_id);
++        ogs_assert(OGS_OK == smf_5gc_pfcp_send_session_establishment_request(
++                    sess, stream, 0));
++        break;
++
+     case SMF_EVT_N4_MESSAGE:
+         pfcp_xact = ogs_pfcp_xact_find_by_id(e->pfcp_xact_id);
+         ogs_assert(pfcp_xact);
+@@ -1425,7 +1451,12 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
+         case OGS_PFCP_SESSION_REPORT_REQUEST_TYPE:
+             release = smf_n4_handle_session_report_request(sess, pfcp_xact,
+                             &pfcp_message->pfcp_session_report_request);
+-            if (release) {
++            if (release && !sess->epc) {
++                /* Stop the UPF first, then tell the UE. Same steps as when
++                 * the PCF ends a PDU session. */
++                smf_trigger_session_release(
++                        sess, NULL, OGS_PFCP_DELETE_TRIGGER_PCF_INITIATED);
++            } else if (release) {
+                 e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_LOCAL_INITIATED;
+                 OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion);
+             }
+@@ -1453,7 +1484,10 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
+                  */
+                 diam_err = smf_gy_handle_cca_update_request(
+                         sess, gy_message);
+-                if (diam_err != ER_DIAMETER_SUCCESS)
++                if (diam_err != ER_DIAMETER_SUCCESS && !sess->epc)
++                    smf_trigger_session_release(
++                        sess, NULL, OGS_PFCP_DELETE_TRIGGER_PCF_INITIATED);
++                else if (diam_err != ER_DIAMETER_SUCCESS)
+                     OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion);
+                 break;
+             }
+diff --git a/src/smf/gy-handler.c b/src/smf/gy-handler.c
+index de51cef..b6aef04 100644
+--- a/src/smf/gy-handler.c
++++ b/src/smf/gy-handler.c
+@@ -129,7 +129,8 @@ uint32_t smf_gy_handle_cca_initial_request(
+ 
+     ogs_assert(sess);
+     ogs_assert(gy_message);
+-    ogs_assert(gtp_xact);
++    if (sess->epc)
++        ogs_assert(gtp_xact);
+ 
+     ogs_debug("[Gy CCA Initial]");
+     ogs_debug("    SGW_S5C_TEID[0x%x] PGW_S5C_TEID[0x%x]",
+@@ -249,10 +250,14 @@ uint32_t smf_gy_handle_cca_update_request(
+     /* Send PFCP Session Modification Request if we need to update the params. */
+     if (modify_flags) {
+         modify_flags |= OGS_PFCP_MODIFY_URR|OGS_PFCP_MODIFY_UL_ONLY;
+-        rv = smf_epc_pfcp_send_all_pdr_modification_request(
+-                sess, OGS_INVALID_POOL_ID, NULL, modify_flags,
+-                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
+-                OGS_GTP1_CAUSE_REACTIACTION_REQUESTED);
++        if (sess->epc)
++            rv = smf_epc_pfcp_send_all_pdr_modification_request(
++                    sess, OGS_INVALID_POOL_ID, NULL, modify_flags,
++                    OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
++                    OGS_GTP1_CAUSE_REACTIACTION_REQUESTED);
++        else
++            rv = smf_5gc_pfcp_send_all_pdr_modification_request(
++                    sess, NULL, modify_flags, 0, 0);
+         ogs_assert(rv == OGS_OK);
+     }
+     return ER_DIAMETER_SUCCESS;
+diff --git a/src/smf/gy-path.c b/src/smf/gy-path.c
+index 7c56e68..f70857c 100644
+--- a/src/smf/gy-path.c
++++ b/src/smf/gy-path.c
+@@ -350,6 +350,7 @@ static void fill_ps_information(smf_sess_t *sess, uint32_t cc_request_type,
+     struct sockaddr_in6 sin6;
+     char buf[OGS_PLMNIDSTRLEN];
+     char digit;
++    uint8_t rat_type;
+ 
+     smf_ue_t *smf_ue = NULL;
+ 
+@@ -565,10 +566,11 @@ static void fill_ps_information(smf_sess_t *sess, uint32_t cc_request_type,
+     smf_fd_msg_avp_add_3gpp_uli(sess, (struct msg *)avpch1);
+ 
+     /* 3GPP-RAT-Type, TS 29.061 16.4.7.2 21 */
+-    /* GGSN: TS 29.060 7.7.50, PGW: TS 29.274 8.17 */
++    /* GGSN: TS 29.060 7.7.50, PGW: TS 29.274 8.17, 5GC: 51 is NR */
+     ret = fd_msg_avp_new(ogs_diam_gy_3gpp_rat_type, 0, &avpch2);
+     ogs_assert(ret == 0);
+-    val.os.data = (uint8_t*)&sess->gtp_rat_type;
++    rat_type = sess->epc ? sess->gtp_rat_type : 51;
++    val.os.data = &rat_type;
+     val.os.len = 1;
+     ret = fd_msg_avp_setvalue(avpch2, &val);
+     ogs_assert(ret == 0);
+@@ -1110,6 +1112,12 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
+     }
+ 
+     sess = smf_sess_find_by_id(sess_data->sess_id);
++    if (!sess && sess_data->cc_request_type ==
++            OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST) {
++        /* A 5GC session does not wait for its last answer. */
++        ogs_debug("    Session has already been removed");
++        goto cleanup;
++    }
+     if (!sess) {
+         ogs_error("Session not found: %d", sess_data->sess_id);
+         error++;
+@@ -1538,6 +1546,27 @@ error_out:
+     return 0;
+ }
+ 
++static bool gy_running = false;
++
++/* Report the last usage of a 5GC session that is being removed. */
++void smf_gy_terminate_5gc_session(smf_sess_t *sess)
++{
++    ogs_assert(sess);
++
++    if (!gy_running || !sess->sm_data.gy_session_created)
++        return;
++    sess->sm_data.gy_session_created = false;
++
++    if (smf_use_gy_iface() != 1) {
++        ogs_error("No Gy Diameter Peer: last usage is not reported");
++        return;
++    }
++
++    sess->gy.reporting_reason = OGS_DIAM_GY_REPORTING_REASON_FINAL;
++    smf_gy_send_ccr(sess, OGS_INVALID_POOL_ID,
++            OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST);
++}
++
+ int smf_gy_init(void)
+ {
+     int ret;
+@@ -1570,6 +1599,8 @@ int smf_gy_init(void)
+     ret = fd_disp_app_support(ogs_diam_gy_application, NULL, 1, 0);
+     ogs_assert(ret == 0);
+ 
++    gy_running = true;
++
+     return OGS_OK;
+ }
+ 
+@@ -1577,6 +1608,8 @@ void smf_gy_final(void)
+ {
+     int ret;
+ 
++    gy_running = false;
++
+     ret = fd_sess_handler_destroy(&smf_gy_reg, NULL);
+     ogs_assert(ret == 0);
+ 
+diff --git a/src/smf/n4-handler.c b/src/smf/n4-handler.c
+index 0753e55..50f5f49 100644
+--- a/src/smf/n4-handler.c
++++ b/src/smf/n4-handler.c
+@@ -1166,6 +1166,46 @@ void smf_5gc_n4_handle_session_modification_response(
+     }
+ }
+ 
++/* Add the usage in the last report of a PFCP session to the Gy counters */
++static void add_usage_at_deletion(
++        smf_sess_t *sess, ogs_pfcp_session_deletion_response_t *rsp)
++{
++    smf_bearer_t *bearer = NULL;
++    unsigned int i;
++
++    bearer = smf_default_bearer_in_sess(sess);
++    for (i = 0; i < OGS_ARRAY_SIZE(rsp->usage_report); i++) {
++        ogs_pfcp_tlv_usage_report_session_deletion_response_t *use_rep =
++            &rsp->usage_report[i];
++        uint32_t urr_id;
++        int16_t decoded;
++        ogs_pfcp_volume_measurement_t volume;
++        ogs_pfcp_usage_report_trigger_t rep_trig;
++        if (use_rep->presence == 0)
++            break;
++        if (use_rep->urr_id.presence == 0)
++            continue;
++        urr_id = use_rep->urr_id.u32;
++        if (!bearer || !bearer->urr || bearer->urr->id != urr_id)
++            continue;
++        decoded = ogs_pfcp_parse_volume_measurement(
++                &volume, &use_rep->volume_measurement);
++        if (use_rep->volume_measurement.len != decoded) {
++            ogs_error("Invalid Volume Measurement");
++            continue;
++        }
++        if (volume.ulvol)
++            sess->gy.ul_octets += volume.uplink_volume;
++        if (volume.dlvol)
++            sess->gy.dl_octets += volume.downlink_volume;
++        sess->gy.duration += use_rep->duration_measurement.u32;
++        ogs_pfcp_parse_usage_report_trigger(
++                &rep_trig, &use_rep->usage_report_trigger);
++        sess->gy.reporting_reason =
++            smf_pfcp_urr_usage_report_trigger2diam_gy_reporting_reason(&rep_trig);
++    }
++}
++
+ int smf_5gc_n4_handle_session_deletion_response(
+         smf_sess_t *sess, ogs_sbi_stream_t *stream, int trigger,
+         ogs_pfcp_session_deletion_response_t *rsp)
+@@ -1235,6 +1275,9 @@ int smf_5gc_n4_handle_session_deletion_response(
+         return status;
+     }
+ 
++    if (status == OGS_SBI_HTTP_STATUS_OK)
++        add_usage_at_deletion(sess, rsp);
++
+     return status;
+ }
+ 
+@@ -1728,9 +1771,6 @@ uint8_t smf_epc_n4_handle_session_deletion_response(
+         smf_sess_t *sess, ogs_pfcp_xact_t *xact,
+         ogs_pfcp_session_deletion_response_t *rsp)
+ {
+-    smf_bearer_t *bearer = NULL;
+-    unsigned int i;
+-
+     ogs_assert(sess);
+     ogs_assert(xact);
+     ogs_assert(rsp);
+@@ -1750,37 +1790,7 @@ uint8_t smf_epc_n4_handle_session_deletion_response(
+ 
+     ogs_assert(sess);
+ 
+-    bearer = smf_default_bearer_in_sess(sess);
+-    for (i = 0; i < OGS_ARRAY_SIZE(rsp->usage_report); i++) {
+-        ogs_pfcp_tlv_usage_report_session_deletion_response_t *use_rep =
+-            &rsp->usage_report[i];
+-        uint32_t urr_id;
+-        int16_t decoded;
+-        ogs_pfcp_volume_measurement_t volume;
+-        ogs_pfcp_usage_report_trigger_t rep_trig;
+-        if (use_rep->presence == 0)
+-            break;
+-        if (use_rep->urr_id.presence == 0)
+-            continue;
+-        urr_id = use_rep->urr_id.u32;
+-        if (!bearer || !bearer->urr || bearer->urr->id != urr_id)
+-            continue;
+-        decoded = ogs_pfcp_parse_volume_measurement(
+-                &volume, &use_rep->volume_measurement);
+-        if (use_rep->volume_measurement.len != decoded) {
+-            ogs_error("Invalid Volume Measurement");
+-            continue;
+-        }
+-        if (volume.ulvol)
+-            sess->gy.ul_octets += volume.uplink_volume;
+-        if (volume.dlvol)
+-            sess->gy.dl_octets += volume.downlink_volume;
+-        sess->gy.duration += use_rep->duration_measurement.u32;
+-        ogs_pfcp_parse_usage_report_trigger(
+-                &rep_trig, &use_rep->usage_report_trigger);
+-        sess->gy.reporting_reason =
+-            smf_pfcp_urr_usage_report_trigger2diam_gy_reporting_reason(&rep_trig);
+-    }
++    add_usage_at_deletion(sess, rsp);
+ 
+     return OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
+ }
+diff --git a/src/smf/npcf-handler.c b/src/smf/npcf-handler.c
+index db8fca4..87219bc 100644
+--- a/src/smf/npcf-handler.c
++++ b/src/smf/npcf-handler.c
+@@ -19,6 +19,7 @@
+ 
+ #include "sbi-path.h"
+ #include "pfcp-path.h"
++#include "fd-path.h"
+ #include "nas-path.h"
+ #include "local-path.h"
+ #include "binding.h"
+@@ -1008,6 +1009,25 @@ bool smf_npcf_smpolicycontrol_handle_create(
+     cp2up_pdr->precedence = OGS_PFCP_CP2UP_PDR_PRECEDENCE;
+     up2cp_pdr->precedence = OGS_PFCP_UP2CP_PDR_PRECEDENCE;
+ 
++    /*
++     * Online charging: ask the OCS first. The PFCP session is established
++     * when it agrees, in smf_gsm_state_wait_pfcp_establishment().
++     */
++    switch (smf_use_gy_iface()) {
++    case 1:
++        sess->sm_data.gy_ccr_init_in_flight = true;
++        sess->sm_data.gy_stream_id = stream ?
++            ogs_sbi_id_from_stream(stream) : OGS_INVALID_POOL_ID;
++        smf_gy_send_ccr(sess, OGS_INVALID_POOL_ID,
++                OGS_DIAM_GY_CC_REQUEST_TYPE_INITIAL_REQUEST);
++        return true;
++    case -1:
++        ogs_error("[%s:%d] No Gy Diameter Peer", smf_ue->supi, sess->psi);
++        return false;
++    default:
++        break;
++    }
++
+     ogs_assert(OGS_OK ==
+             smf_5gc_pfcp_send_session_establishment_request(sess, stream, 0));
+ 
+diff --git a/src/smf/pfcp-path.c b/src/smf/pfcp-path.c
+index 91e6428..22eb10a 100644
+--- a/src/smf/pfcp-path.c
++++ b/src/smf/pfcp-path.c
+@@ -669,7 +669,8 @@ int smf_5gc_pfcp_send_all_pdr_modification_request(
+     ogs_pfcp_pdr_t *pdr = NULL;
+ 
+     ogs_assert(sess);
+-    if ((flags & OGS_PFCP_MODIFY_ERROR_INDICATION) == 0)
++    /* A quota update from the OCS (URR) does not answer any SBI request. */
++    if ((flags & (OGS_PFCP_MODIFY_ERROR_INDICATION|OGS_PFCP_MODIFY_URR)) == 0)
+         ogs_assert(stream);
+ 
+     xact = ogs_pfcp_xact_local_create(

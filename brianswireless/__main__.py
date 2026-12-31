@@ -69,12 +69,20 @@ def demo():
         c.close()
 
 
+def host_port(text):
+    host, _, port = text.rpartition(":")
+    if not host or not port.isdigit():
+        raise ValueError(f"{text}: write it as address:port, such as 127.0.0.5:7777")
+    return host.strip("[]"), int(port)
+
+
 def serve_gy(c, a):
     import logging
     from .gy import Charging, GyServer, Sync
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     charging = Charging(c)
-    with GyServer((a.host, a.port), charging, a.identity, a.realm, a.smf or ["smf.localdomain"], a.mme or []) as server:
+    with GyServer((a.host, a.port), charging, a.identity, a.realm, a.smf or ["smf.localdomain"], a.mme or [],
+                  [host_port(x) for x in a.amf or []]) as server:
         if a.sync:
             if a.resync:
                 with c.tx() as db:
@@ -82,8 +90,8 @@ def serve_gy(c, a):
             sync = Sync(c, a.sync, server.disconnect)
             charging.changed = sync.wake.set
             sync.start()
-        if not a.sync or not a.mme:
-            print("Without --sync and --mme, data is counted, but lines are not slowed down when their "
+        if not a.sync or not (a.mme or a.amf):
+            print("Without --sync, and --mme or --amf, data is counted, but lines are not slowed down when their "
                   "allowance runs out, and a stopped line stays connected for some minutes.")
         print(f"Waiting for Open5GS on {a.host}:{a.port} as {a.identity}", flush=True)
         try:
@@ -142,6 +150,7 @@ def main(argv=None):
     s.add_argument("--realm", default="localdomain", help="must match the SMF's realm")
     s.add_argument("--smf", action="append", metavar="NAME", help="an SMF to accept (default smf.localdomain)")
     s.add_argument("--mme", action="append", metavar="NAME", help="an MME to accept, such as mme.localdomain")
+    s.add_argument("--amf", action="append", metavar="ADDRESS:PORT", help="a 5G AMF, such as 127.0.0.5:7777")
     s.add_argument("--sync", metavar="COMMAND", help='keep Open5GS up to date, for example "mongosh --quiet"')
     s.add_argument("--resync", action="store_true", help="send every line again, after its database was lost")
     a = p.parse_args(argv)
