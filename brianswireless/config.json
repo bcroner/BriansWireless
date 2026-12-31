@@ -1,0 +1,30 @@
+{
+  "carrier_name": "BriansWireless",
+  "mcc": "001",
+  "mnc": "01",
+  "plans": {
+    "basic":     {"name": "Basic",     "price_cents": 1500, "data_mb": 2000,  "voice_min": null, "sms": null, "full_kbps": 100000, "slow_kbps": 128},
+    "standard":  {"name": "Standard",  "price_cents": 2500, "data_mb": 15000, "voice_min": null, "sms": null, "full_kbps": 300000, "slow_kbps": 512},
+    "unlimited": {"name": "Unlimited", "price_cents": 4000, "data_mb": 60000, "voice_min": null, "sms": null, "full_kbps": 1000000, "slow_kbps": 1500},
+    "device":    {"name": "Device",    "price_cents": 500,  "data_mb": 500,   "voice_min": 0,    "sms": 100,  "full_kbps": 5000, "slow_kbps": 0}
+  },
+  "tax_bps": {},
+  "rates": {
+    "+1":    {"name": "US and Canada", "voice_cents": 0, "sms_cents": 0},
+    "+44":   {"name": "United Kingdom", "voice_cents": 5, "sms_cents": 5},
+    "+52":   {"name": "Mexico", "voice_cents": 5, "sms_cents": 5},
+    "+91":   {"name": "India", "voice_cents": 5, "sms_cents": 5}
+  },
+  "blocked_prefixes": ["+1900", "+1976",
+    "+1242", "+1246", "+1264", "+1268", "+1284", "+1345", "+1441", "+1473", "+1649", "+1658", "+1664",
+    "+1721", "+1758", "+1767", "+1784", "+1809", "+1829", "+1849", "+1868", "+1869", "+1876"],
+  "emergency_numbers": ["911", "112"],
+  "grace_days": 3,
+  "suspended_days": 30,
+  "number_aging_days": 60,
+  "transfer_pin_days": 7,
+  "pin_reset_hold_hours": 24,
+  "quota_mb": 50,
+  "quota_minutes": 5,
+  "session_timeout_seconds": 3600
+}
