@@ -69,6 +69,29 @@ def demo():
         c.close()
 
 
+def serve_gy(c, a):
+    import logging
+    from .gy import Charging, GyServer, Sync
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    charging = Charging(c)
+    with GyServer((a.host, a.port), charging, a.identity, a.realm, a.smf or ["smf.localdomain"], a.mme or []) as server:
+        if a.sync:
+            if a.resync:
+                with c.tx() as db:
+                    db.execute("DELETE FROM network_told")
+            sync = Sync(c, a.sync, server.disconnect)
+            charging.changed = sync.wake.set
+            sync.start()
+        if not a.sync or not a.mme:
+            print("Without --sync and --mme, data is counted, but lines are not slowed down when their "
+                  "allowance runs out, and a stopped line stays connected for some minutes.")
+        print(f"Waiting for Open5GS on {a.host}:{a.port} as {a.identity}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="brianswireless", description="Run a wireless carrier.")
     p.add_argument("--db", default=os.environ.get("BW_DB", "carrier.db"), help="database file (default carrier.db)")
@@ -112,6 +135,15 @@ def main(argv=None):
     cmd("send-notices", "email waiting notices (needs BW_SMTP_HOST)")
     cmd("export-open5gs", "write a mongosh script for an Open5GS core", "file")
     cmd("serve", "start the web API", "--host", "--port")
+    s = sub.add_parser("serve-gy", help="meter data on an Open5GS network", description="Live charging for Open5GS.")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=3868)
+    s.add_argument("--identity", default="ocs.localdomain", help="our Diameter name")
+    s.add_argument("--realm", default="localdomain", help="must match the SMF's realm")
+    s.add_argument("--smf", action="append", metavar="NAME", help="an SMF to accept (default smf.localdomain)")
+    s.add_argument("--mme", action="append", metavar="NAME", help="an MME to accept, such as mme.localdomain")
+    s.add_argument("--sync", metavar="COMMAND", help='keep Open5GS up to date, for example "mongosh --quiet"')
+    s.add_argument("--resync", action="store_true", help="send every line again, after its database was lost")
     a = p.parse_args(argv)
 
     if a.cmd == "demo":
@@ -168,6 +200,8 @@ def main(argv=None):
         with private_file(a.file) as f:
             f.write(c.export_open5gs())
         print(f"Wrote {a.file}. Run it with mongosh, then delete it: it holds secret keys.")
+    elif a.cmd == "serve-gy":
+        serve_gy(c, a)
     elif a.cmd == "serve":
         from .api import make_server
         s = make_server(c, a.host, a.port, os.environ.get("BW_STAFF_TOKEN"), os.environ.get("BW_NETWORK_TOKEN"))

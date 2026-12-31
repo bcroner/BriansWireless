@@ -5,7 +5,7 @@ import re
 import secrets
 
 from . import crypto
-from .store import DAY, MB, CarrierError, normalize, whole
+from .store import DAY, CarrierError, normalize, whole
 
 SQN_STEP, SQN_MAX = 32, 2 ** 48
 
@@ -347,39 +347,50 @@ class Service:
         return {"account": account, "name": a["name"], "balance_cents": self.balance(account),
                 "available_cents": self.available(account), "locked": bool(a["locked"]), "lines": lines}
 
-    def export_open5gs(self):
-        """A mongosh script that makes an Open5GS subscriber database match ours.
-
-        Lines without service are removed, because Open5GS stores a barring flag
-        but its MME and AMF do not act on it. Counters (sqn) of existing
-        subscribers are left alone.
-        """
-        out = ["// Contains SIM secret keys. Delete after use.", "const L = (n) => NumberLong(String(n)), I = (n) => NumberInt(n);",
-               "const ops = [];"]
-        for s in self.all("SELECT s.*, l.id line, l.msisdn, l.status FROM sims s LEFT JOIN lines l ON l.imsi=s.imsi "
-                          "AND l.status!='terminated' WHERE s.state!='stock' ORDER BY s.imsi"):
-            where = json.dumps({"imsi": s["imsi"]})
+    def network_state(self):
+        """What the network should know about each issued SIM: [number, kbps], or None without service."""
+        state = {}
+        for s in self.all("SELECT s.imsi, s.iccid, l.id line, l.msisdn, l.status FROM sims s LEFT JOIN lines l "
+                          "ON l.imsi=s.imsi AND l.status!='terminated' WHERE s.state!='stock' ORDER BY s.imsi"):
             if s["status"] not in ("active", "grace"):
-                out.append(f"ops.push({{deleteOne: {{filter: {where}}}}});")
+                state[s["imsi"]] = None
                 continue
             line = self.get("lines", s["line"])
             plan, limit = self.plan(line["plan"]), self._allowance(line, "data")
             full = limit is None or self.used(line, "data") < limit
-            kbps = plan["full_kbps"] if full else plan["slow_kbps"]
-            if not kbps:   # data is used up and the plan has no slow speed
-                kbps = 1
-            k, opc = self._keys(s)
-            speed = f"{{value: I({kbps}), unit: I(1)}}"
+            state[s["imsi"]] = [s["msisdn"], plan["full_kbps"] if full else plan["slow_kbps"]]
+        return state
+
+    def export_open5gs(self, only=None):
+        """A mongosh script that makes an Open5GS subscriber database match ours.
+
+        Lines without service are removed, because Open5GS stores a barring flag
+        but its MME and AMF do not act on it. Counters (sqn) of existing
+        subscribers are left alone. `only` limits it to some SIMs.
+        """
+        out = ["// Contains SIM secret keys. Delete after use.",
+               "const L = (n) => NumberLong(String(n)), I = (n) => NumberInt(n);", "const ops = [];"]
+        for imsi, want in self.network_state().items():
+            if only is not None and imsi not in only:
+                continue
+            where = json.dumps({"imsi": imsi})
+            if want is None:
+                out.append(f"ops.push({{deleteOne: {{filter: {where}}}}});")
+                continue
+            msisdn, kbps = want
+            sim = self.get("sims", imsi, "imsi")
+            k, opc = self._keys(sim)
+            speed = f"{{value: I({kbps or 1}), unit: I(1)}}"   # Open5GS reads 0 as no limit
             ambr = f"{{downlink: {speed}, uplink: {speed}}}"
-            sets = (f"{{schema_version: I(1), msisdn: [{json.dumps(s['msisdn'][1:])}], "
+            sets = (f"{{schema_version: I(1), msisdn: [{json.dumps(msisdn[1:])}], "
                     f"'security.k': '{k.hex()}', 'security.op': null, 'security.opc': '{opc.hex()}', "
-                    f"'security.amf': '{s['amf']}', ambr: {ambr}, "
+                    f"'security.amf': '{sim['amf']}', ambr: {ambr}, "
                     f"slice: [{{sst: I(1), default_indicator: true, session: [{{name: 'internet', type: I(3), "
                     f"qos: {{index: I(9), arp: {{priority_level: I(8), pre_emption_capability: I(1), "
                     f"pre_emption_vulnerability: I(1)}}}}, ambr: {ambr}, pcc_rule: []}}]}}], "
                     f"access_restriction_data: I(32), subscriber_status: I(0), operator_determined_barring: I(0), "
                     f"network_access_mode: I(0), subscribed_rau_tau_timer: I(12)}}")
             out.append(f"ops.push({{updateOne: {{filter: {where}, update: {{$set: {sets}, "
-                       f"$setOnInsert: {{'security.sqn': L({s['sqn']})}}}}, upsert: true}}}});")
+                       f"$setOnInsert: {{'security.sqn': L({sim['sqn']})}}}}, upsert: true}}}});")
         out.append("if (ops.length) printjson(db.getSiblingDB('open5gs').subscribers.bulkWrite(ops));")
         return "\n".join(out) + "\n"

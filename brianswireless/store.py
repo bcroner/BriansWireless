@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS sessions(
   opened INTEGER NOT NULL, last_seen INTEGER NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
   granted INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0, rate INTEGER NOT NULL DEFAULT 0,
   reserved INTEGER NOT NULL DEFAULT 0, charged INTEGER NOT NULL DEFAULT 0,
-  open INTEGER NOT NULL DEFAULT 1, last_report TEXT, last_reply TEXT);
+  open INTEGER NOT NULL DEFAULT 1,  -- 0 closed, 1 open, 2 idle
+  last_report TEXT, last_reply TEXT);
 CREATE INDEX IF NOT EXISTS open_sessions ON sessions(line) WHERE open = 1;
 CREATE TABLE IF NOT EXISTS invoices(
   id INTEGER PRIMARY KEY, account INTEGER NOT NULL, line INTEGER NOT NULL, ts INTEGER NOT NULL,
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS port_ins(
   status TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS transfer_pins(
   msisdn TEXT PRIMARY KEY, pin BLOB NOT NULL, expires INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS network_told(imsi TEXT PRIMARY KEY, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL);
 """
@@ -114,6 +116,9 @@ def load_config(path=None):
         raise ValueError("mcc must have 3 digits and mnc 2 or 3")
     if not 45 <= cfg["number_aging_days"] <= 90:
         raise ValueError("number_aging_days must be 45 to 90 (47 CFR 52.15(f)(1)(ii), residential)")
+    cfg.setdefault("free_apns", ["ims"])
+    cfg.setdefault("emergency_apns", ["sos"])
+    whole(cfg.setdefault("recheck_seconds", 300), "recheck_seconds", 30)
     for code, p in cfg["plans"].items():
         for key in ("price_cents", "full_kbps", "slow_kbps"):
             whole(p[key], f"plan {code} {key}")

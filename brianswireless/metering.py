@@ -82,31 +82,44 @@ class Metering:
                 reply["kbps"] = plan["full_kbps"]
             if left is None or left > 0:
                 reply["granted"] = quota if left is None else min(quota, left)
+                if left is not None and left <= quota and s["service"] == "data" and not plan["slow_kbps"]:
+                    reply["last"] = True   # data stops when this is used
             elif s["service"] == "data" and plan["slow_kbps"]:
-                reply["granted"], reply["kbps"] = quota, plan["slow_kbps"]
+                reply["granted"], reply["kbps"], reply["slowed"] = quota, plan["slow_kbps"], True
         if not reply["granted"]:
             reply["reason"] = "out_of_balance" if s["rate"] else "allowance_used"
-        self.db.execute("UPDATE sessions SET granted=?, reserved=?, open=? WHERE id=?",
-                        (reply["granted"], reserved, int(reply["granted"] > 0), s["id"]))
+        self.db.execute("UPDATE sessions SET granted=?, reserved=?, open=?, last_reply=? WHERE id=?",
+                        (reply["granted"], reserved, int(reply["granted"] > 0), json.dumps(reply), s["id"]))
         return reply
 
-    def open_session(self, imsi, service, dest=""):
-        """Start a data connection or an outgoing call."""
+    def open_session(self, imsi, service, dest="", ref=None):
+        """Start a data connection or an outgoing call.
+
+        With `ref`, the network's own name for the session, asking twice opens one session.
+        """
         if service not in ("data", "voice"):
             raise CarrierError("bad_value", "service must be data or voice")
         if service == "voice" and self.is_emergency(dest):
             return self._emergency(imsi, service, dest)
         dest = normalize(dest) if service == "voice" else str(dest)
         with self.tx() as db:
+            sid = ref or uuid.uuid4().hex
+            old = self.one("SELECT * FROM sessions WHERE id=?", sid)
+            if old:
+                if (old["imsi"], old["service"], old["dest"], old["seq"]) != (imsi, service, dest, 0):
+                    raise CarrierError("reference_reused", "this session name was already used")
+                return json.loads(old["last_reply"])
             line = self._serving_line(imsi)
             rate = self._rate(dest, "voice") if service == "voice" else 0
-            sid = uuid.uuid4().hex
             db.execute("INSERT INTO sessions(id,line,imsi,service,dest,opened,last_seen,rate) VALUES(?,?,?,?,?,?,?,?)",
                        (sid, line["id"], imsi, service, dest, self.now(), self.now(), rate))
             return self._grant(self.get("sessions", sid), line)
 
-    def report(self, session, seq, used, final=False):
-        """Record bytes or seconds used since the last report. Resending a report is harmless."""
+    def report(self, session, seq, used, final=False, gaps=False):
+        """Record bytes or seconds used since the last report. Resending a report is harmless.
+
+        `gaps` accepts skipped numbers, for networks that do not repeat a lost report.
+        """
         whole(seq, "seq", 1)
         whole(used, "used")
         body = json.dumps([seq, used, bool(final)])
@@ -116,7 +129,7 @@ class Metering:
                 return {"session": session, "emergency": True, "granted": None}
             if s["last_report"] == body:
                 return json.loads(s["last_reply"])
-            if seq != s["seq"] + 1:
+            if seq <= s["seq"] or (seq > s["seq"] + 1 and not gaps):
                 raise CarrierError("bad_sequence", f"expected report {s['seq'] + 1}, got {seq}")
             line = self.get("lines", s["line"])
             total = s["used"] + used
@@ -173,10 +186,10 @@ class Metering:
             return {"allowed": True, "cost_cents": rate}
 
     def _close_sessions(self, line):
-        self.db.execute("UPDATE sessions SET open=0, granted=0, reserved=0 WHERE line=? AND open=1", (line,))
+        self.db.execute("UPDATE sessions SET open=0, granted=0, reserved=0 WHERE line=? AND open!=0", (line,))
 
     def expire_sessions(self):
-        """Release what is held by sessions the network stopped reporting on."""
+        """Release what is held by silent sessions. One that was only idle resumes with its next report."""
         with self.tx() as db:
-            return db.execute("UPDATE sessions SET open=0, granted=0, reserved=0 WHERE open=1 AND last_seen<=?",
+            return db.execute("UPDATE sessions SET open=2, granted=0, reserved=0 WHERE open=1 AND last_seen<=?",
                               (self.now() - self.cfg["session_timeout_seconds"],)).rowcount

@@ -54,20 +54,54 @@ Send `Authorization: Bearer <token>`. It listens on this computer only and has n
 
 Incoming calls and texts are free and are not metered.
 
-## Connecting a radio network
+## Connecting a 4G network
 
-`export-open5gs` writes a script that loads active lines into [Open5GS](https://open5gs.org), an open-source 4G/5G core. Run it with `mongosh`, then delete it, because it contains SIM keys. Run it again after `daily` and after any block, swap or cancellation, since a stopped line stays on the network until you do.
+BriansWireless works with [Open5GS](https://open5gs.org), an open-source 4G/5G core. One command loads your lines into it, meters data as it is used, slows a line down when its allowance runs out, and cuts off stopped lines:
 
-- With Open5GS, let Open5GS authenticate the SIMs. `/network/auth` is for a core that asks an outside system. Using both for the same SIM makes the counters disagree.
-- Open5GS does not call `/network/sessions`. It speaks Diameter (Gy) for live charging, and **that bridge is not written yet**. Until it is, data use is not metered on an Open5GS network.
+```bash
+python3 -m brianswireless serve-gy --mme mme.localdomain --sync "mongosh --quiet"
+```
+
+Tell Open5GS about it. Add this peer to the `freeDiameter` settings of both the SMF and the MME:
+
+```
+ConnectPeer = "ocs.localdomain" { ConnectTo = "127.0.0.1"; No_TLS; };
+```
+
+and this to `smf.yaml`, so that data is refused, not given away, when charging is down:
+
+```yaml
+smf:
+  ctf:
+    enabled: yes
+```
+
+If your names differ from the Open5GS defaults, see `serve-gy --help`. The realm must be the SMF's own.
+
+What happens then:
+
+- **Allowance used up:** within seconds the phone is told to reconnect, and comes back at the slow speed. The radio enforces the speed. A plan with no slow speed (Device) loses data instead, and cannot rejoin until it renews or changes plan.
+- **Blocked, suspended, cancelled or swapped SIM:** the phone is disconnected, usually within 10 seconds.
+- **Renewed or upgraded:** the phone reconnects at full speed. After a block is lifted, the customer may need to restart the phone.
+- **Restarts:** nothing already reported is lost, and changes made while it was down are passed on afterwards.
+- Access points in `free_apns` (voice over 4G) are not counted. Those in `emergency_apns` are never refused.
+
+Limits:
+
+- **4G data only.** Open5GS does not do live charging for 5G standalone, so data there is **not counted**. Do not offer it yet.
+- **Calls and texts are not connected.** They need a voice system (IMS), which would have to use the web API above.
+- Let Open5GS authenticate the SIMs. `/network/auth` is for cores that ask an outside system. Using both for one SIM makes the counters disagree.
+- The link has no encryption. Keep it on one machine or a private network.
 - `config.json` uses the test network code 001-01. Use your own when you have one.
+
+`export-open5gs` writes the same subscriber update to a file, for doing it by hand. It holds SIM keys: delete it after use.
 
 ## What has and has not been checked
 
+- **Against real Open5GS 2.8 and MongoDB 7**, with its simulated tower and phone on one machine: bytes counted exactly, slowdown and rejoin, plans that stop, upgrades, blocking a phone in use, free voice traffic, and the charging server stopping and restarting.
 - SIM cryptography matches the 3GPP and FIPS test vectors, and Open5GS's own C code for the 4G and 5G keys.
-- A simulated SIM joins, resynchronises, and rejects forged or replayed challenges.
 - Random sequences of payments, calls, plan changes and renewals never unbalance the books or overdraw an account.
-- **Not tested:** real SIM cards, radios, a running Open5GS, or a real phone company. SQLite suits a small carrier; no load test has been done.
+- **Not tested:** real SIM cards, phones or radios, a busy network, or a real phone company. SQLite suits a small carrier; no load test has been done.
 
 ## Before selling service in the US
 
