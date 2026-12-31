@@ -45,6 +45,8 @@ def post_json(address, path, body, timeout=5):
                 if flags & 32:
                     data = data[5:]
                 while data and data[0] & 0xE0 == 0x20:   # table size updates may come first
-                    data = data[1:]
+                    long, data = data[0] & 31 == 31, data[1:]
+                    while long and data:
+                        long, data = bool(data[0] & 128), data[1:]
                 first = data[0] & 0x7F if data and data[0] & 0x80 else 0
                 return STATUS.get(first, 0)   # 0: answered, with some rarer code

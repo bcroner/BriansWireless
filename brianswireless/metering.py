@@ -1,6 +1,7 @@
 """Real-time metering. The network asks for a grant, reports use, asks again."""
 import contextlib
 import json
+import re
 import uuid
 
 from .store import MB, CarrierError, normalize, whole
@@ -48,6 +49,16 @@ class Metering:
         if line["status"] not in ("active", "grace"):
             raise CarrierError("not_active", f"line is {line['status']}")
         return line
+
+    def find_imsi(self, who):
+        """The SIM now serving a phone number, or `who` itself if it is one of our SIMs."""
+        if re.fullmatch(r"\d{14,15}", who) and self.one("SELECT 1 FROM sims WHERE imsi=?", who):
+            return who
+        try:
+            row = self.one("SELECT imsi FROM lines WHERE msisdn=? AND status!='terminated'", normalize(who))
+        except CarrierError:
+            row = None
+        return row["imsi"] if row else None
 
     def _emergency(self, imsi, service, dest):
         """Always allowed: no SIM, no money and no working database required."""

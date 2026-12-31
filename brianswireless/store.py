@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS port_ins(
   status TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS transfer_pins(
   msisdn TEXT PRIMARY KEY, pin BLOB NOT NULL, expires INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS texts(
+  id INTEGER PRIMARY KEY, sender TEXT NOT NULL, dest TEXT NOT NULL, pdu BLOB NOT NULL, key TEXT NOT NULL,
+  ts INTEGER NOT NULL, next_try INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'waiting');
+CREATE INDEX IF NOT EXISTS texts_waiting ON texts(next_try) WHERE state='waiting';
+CREATE INDEX IF NOT EXISTS texts_key ON texts(key);
 CREATE TABLE IF NOT EXISTS network_told(imsi TEXT PRIMARY KEY, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL);
@@ -118,6 +124,7 @@ def load_config(path=None):
         raise ValueError("number_aging_days must be 45 to 90 (47 CFR 52.15(f)(1)(ii), residential)")
     cfg.setdefault("free_apns", ["ims"])
     cfg.setdefault("emergency_apns", ["sos"])
+    whole(cfg.setdefault("text_keep_days", 3), "text_keep_days", 1)
     whole(cfg.setdefault("recheck_seconds", 300), "recheck_seconds", 30)
     for code, p in cfg["plans"].items():
         for key in ("price_cents", "full_kbps", "slow_kbps"):

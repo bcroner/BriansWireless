@@ -22,6 +22,7 @@
   "free_apns": ["ims"],
   "emergency_apns": ["sos"],
   "recheck_seconds": 300,
+  "text_keep_days": 3,
   "grace_days": 3,
   "suspended_days": 30,
   "number_aging_days": 60,

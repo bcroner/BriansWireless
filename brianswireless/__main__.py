@@ -76,12 +76,27 @@ def host_port(text):
     return host.strip("[]"), int(port)
 
 
+def serve_sms(c, a):
+    import logging
+    from .sms import SmsServer
+    from .voice import ims_domain
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    server = SmsServer(c, (a.host, a.port), host_port(a.icscf), ims_domain(c.cfg), a.number)
+    server.trusted = (a.scscf,)
+    print(f"Carrying texts at {a.host}:{a.port}", flush=True)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+
+
 def serve_gy(c, a):
     import logging
     from .gy import Charging, GyServer, Sync
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     charging = Charging(c)
-    with GyServer((a.host, a.port), charging, a.identity, a.realm, a.smf or ["smf.localdomain"], a.mme or [],
+    with GyServer((a.host, a.port), charging, a.identity, a.realm,
+                  (a.smf or ["smf.localdomain"]) + (a.scscf or []), a.mme or [],
                   [host_port(x) for x in a.amf or []]) as server:
         if a.sync:
             if a.resync:
@@ -143,12 +158,30 @@ def main(argv=None):
     cmd("send-notices", "email waiting notices (needs BW_SMTP_HOST)")
     cmd("export-open5gs", "write a mongosh script for an Open5GS core", "file")
     cmd("serve", "start the web API", "--host", "--port")
-    s = sub.add_parser("serve-gy", help="meter data on an Open5GS network", description="Live charging for Open5GS.")
+    s = sub.add_parser("make-voice", help="write Kamailio settings for calls and texts",
+                       description="Write Kamailio settings for calls and texts into a new folder.")
+    s.add_argument("folder")
+    for name, ip in (("pcscf", 31), ("icscf", 32), ("scscf", 33), ("sms", 34)):
+        s.add_argument(f"--{name}", metavar="IP", default=f"127.0.0.{ip}")
+    s.add_argument("--trunk", default="", metavar="HOST:PORT", help="phone company that carries calls to other networks")
+    s.add_argument("--emergency", default="", metavar="HOST:PORT", help="service that delivers 911 calls")
+    s.add_argument("--realm", default="localdomain")
+    s.add_argument("--hss", default="hss.localdomain=127.0.0.8", metavar="NAME=IP", help="Open5GS's subscriber server")
+    s.add_argument("--ocs", default="ocs.localdomain=127.0.0.1", metavar="NAME=IP", help="where serve-gy runs")
+    s.add_argument("--no-ipsec", action="store_true", help="for tests without real phones")
+    s = sub.add_parser("serve-sms", help="carry texts between phones", description="The text server, for Kamailio.")
+    s.add_argument("--host", default="127.0.0.34")
+    s.add_argument("--port", type=int, default=7060)
+    s.add_argument("--icscf", default="127.0.0.32:4060", metavar="ADDRESS:PORT")
+    s.add_argument("--scscf", default="127.0.0.33", metavar="IP")
+    s.add_argument("--number", default="+10000000000", help="your text center number")
+    s = sub.add_parser("serve-gy", help="meter data and calls live", description="Live charging for Open5GS and Kamailio.")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=3868)
     s.add_argument("--identity", default="ocs.localdomain", help="our Diameter name")
     s.add_argument("--realm", default="localdomain", help="must match the SMF's realm")
     s.add_argument("--smf", action="append", metavar="NAME", help="an SMF to accept (default smf.localdomain)")
+    s.add_argument("--scscf", action="append", metavar="NAME", help="an S-CSCF to accept, such as scscf.localdomain")
     s.add_argument("--mme", action="append", metavar="NAME", help="an MME to accept, such as mme.localdomain")
     s.add_argument("--amf", action="append", metavar="ADDRESS:PORT", help="a 5G AMF, such as 127.0.0.5:7777")
     s.add_argument("--sync", metavar="COMMAND", help='keep Open5GS up to date, for example "mongosh --quiet"')
@@ -157,6 +190,14 @@ def main(argv=None):
 
     if a.cmd == "demo":
         return demo()
+    if a.cmd == "make-voice":
+        from . import voice
+        domain = voice.make(a.folder, load_config(), a.pcscf, a.icscf, a.scscf, a.sms, a.trunk, a.emergency,
+                            a.realm, a.hss, a.ocs, not a.no_ipsec)
+        print(f"Wrote {a.folder} for {domain}. Add the lines in {a.folder}/hosts to /etc/hosts.")
+        if not a.emergency:
+            print("WARNING: --emergency is not set, so 911 calls over this voice core will not connect.")
+        return 0
     c = open_carrier(a.db, create=a.cmd == "init")
     if a.cmd == "init":
         print(f"Created {a.db}. Back up {a.db}.key somewhere separate: without it the SIM keys are lost.")
@@ -209,6 +250,8 @@ def main(argv=None):
         with private_file(a.file) as f:
             f.write(c.export_open5gs())
         print(f"Wrote {a.file}. Run it with mongosh, then delete it: it holds secret keys.")
+    elif a.cmd == "serve-sms":
+        serve_sms(c, a)
     elif a.cmd == "serve-gy":
         serve_gy(c, a)
     elif a.cmd == "serve":

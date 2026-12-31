@@ -1,4 +1,4 @@
-"""Live data charging for Open5GS, over the 3GPP Gy interface (Diameter credit control).
+"""Live charging of data (Open5GS, 3GPP Gy) and calls (Kamailio, 3GPP Ro). Both are Diameter credit control.
 
 Open5GS's SMF connects here. It asks for data when a phone connects, reports what
 was used, and asks again. Its MME may connect too, so that we can disconnect
@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import unquote
 
 from . import diameter as d
 from . import h2
@@ -32,6 +33,12 @@ INITIAL, UPDATE, TERMINATION = 1, 2, 3
 SILENCE = 120   # seconds; healthy peers send a watchdog about every 30
 
 
+def phone_number(uri):
+    """The user part of a tel: or sip: address, without separators or parameters."""
+    m = re.fullmatch(r"<?(?:(?:sips?|tel):)?([^@;>]*).*", (uri or "").strip(), re.S | re.I)
+    return re.sub(r"[\s().-]", "", unquote(m[1])) if m else ""
+
+
 class Charging:
     """Turns one credit-control request into one answer. Knows nothing about sockets."""
 
@@ -41,7 +48,9 @@ class Charging:
     def answer(self, request):
         """Return (result code, answer AVPs)."""
         kind, number = request.number(416), request.number(415)
-        sid, imsi, apn = request.text(263), self._imsi(request), self._apn(request)
+        ims = request.group(873, d.VENDOR_3GPP).group(876, d.VENDOR_3GPP)
+        sid, apn = request.text(263), self._apn(request)
+        imsi = self._caller(request) if ims else self._imsi(request)
         for code, value in ((416, kind), (415, number), (443, imsi)):
             if value is None:
                 return d.MISSING_AVP, [avp(279, [avp(code, b"")])]
@@ -59,13 +68,16 @@ class Charging:
                 if kind != TERMINATION:
                     self.c._serving_line(imsi)
                 return d.SUCCESS, echo + self._units(service, avp(448, self.c.cfg["recheck_seconds"]))
-            ref = f"gy:{sid}"
-            if kind == INITIAL:
+            ref = f"{'ro' if ims else 'gy'}:{sid}"
+            if kind == INITIAL and ims:
+                reply = self.c.open_session(imsi, "voice", phone_number(ims.text(832, d.VENDOR_3GPP)), ref=ref)
+            elif kind == INITIAL:
                 reply = self.c.open_session(imsi, "data", apn, ref=ref)
             else:
-                reply = self.c.report(ref, number, self._used(service), final=kind == TERMINATION, gaps=True)
+                reply = self.c.report(ref, number, self._used(service, bool(ims)), final=kind == TERMINATION, gaps=True)
         except CarrierError as e:
             code = {"no_line": d.USER_UNKNOWN, "not_active": d.SERVICE_DENIED, "not_found": d.UNKNOWN_SESSION,
+                    "blocked_destination": d.RATING_FAILED, "bad_number": d.RATING_FAILED,
                     "bad_sequence": d.BAD_VALUE, "bad_value": d.BAD_VALUE}.get(e.code, d.UNABLE_TO_COMPLY)
             log.info("refused %s for SIM ending %s: %s", ("start", "update", "end")[kind - 1], imsi[-4:], e)
             return code, echo
@@ -74,12 +86,18 @@ class Charging:
             return d.TOO_BUSY, echo
         if kind == TERMINATION:
             return d.SUCCESS, echo
+        if reply.get("emergency"):
+            return d.SUCCESS, echo + self._units(service, avp(431, [avp(420, 86400)]))
+        if not reply["granted"]:
+            used_up = reply.get("reason") in ("allowance_used", "out_of_balance")
+            code = d.CREDIT_LIMIT_REACHED if used_up else d.SERVICE_DENIED
+            # Kamailio reads the outer code, Open5GS the inner one
+            return code if ims else d.SUCCESS, echo + self._units(service, result=code)
+        if ims:
+            return d.SUCCESS, echo + self._units(service, avp(431, [avp(420, reply["granted"])]))
         return d.SUCCESS, echo + self._offer(service, reply)
 
     def _offer(self, service, reply):
-        if not reply["granted"]:
-            used_up = reply.get("reason") == "allowance_used"
-            return self._units(service, result=d.CREDIT_LIMIT_REACHED if used_up else d.SERVICE_DENIED)
         parts = [avp(431, [avp(421, reply["granted"], wide=True)]), avp(448, self.c.cfg["recheck_seconds"])]
         if reply.get("slowed"):
             self.changed()
@@ -99,6 +117,14 @@ class Charging:
                 return s.text(444)
         return None
 
+    def _caller(self, request):
+        """The IMSI of the line a call belongs to, from a number or a SIP address."""
+        for s in request.all(443):
+            who = s.text(444)
+            if who:
+                return self.c.find_imsi(phone_number(who)) or who
+        return None
+
     @staticmethod
     def _apn(request):
         ps = request.group(873, d.VENDOR_3GPP).group(874, d.VENDOR_3GPP)
@@ -106,11 +132,11 @@ class Charging:
         return re.sub(r"\.mnc\d+\.mcc\d+\.gprs$", "", (ps.text(30) or "").lower())
 
     @staticmethod
-    def _used(service):
+    def _used(service, in_seconds):
         total = 0
         for unit in service.all(446):
             both = (unit.number(412) or 0) + (unit.number(414) or 0)
-            total += max(both, unit.number(421) or 0)
+            total += max(both, unit.number(421) or 0) or (unit.number(420) or 0 if in_seconds else 0)
         return total
 
 

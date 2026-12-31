@@ -382,12 +382,17 @@ class Service:
             k, opc = self._keys(sim)
             speed = f"{{value: I({kbps or 1}), unit: I(1)}}"   # Open5GS reads 0 as no limit
             ambr = f"{{downlink: {speed}, uplink: {speed}}}"
+            fast = "{downlink: {value: I(1), unit: I(2)}, uplink: {value: I(1), unit: I(2)}}"   # 1 Mbps
+
+            def session(name, qci, priority, rate):
+                return (f"{{name: '{name}', type: I(3), qos: {{index: I({qci}), arp: {{priority_level: I({priority}), "
+                        f"pre_emption_capability: I(1), pre_emption_vulnerability: I(1)}}}}, "
+                        f"ambr: {rate}, pcc_rule: []}}")
             sets = (f"{{schema_version: I(1), msisdn: [{json.dumps(msisdn[1:])}], "
                     f"'security.k': '{k.hex()}', 'security.op': null, 'security.opc': '{opc.hex()}', "
                     f"'security.amf': '{sim['amf']}', ambr: {ambr}, "
-                    f"slice: [{{sst: I(1), default_indicator: true, session: [{{name: 'internet', type: I(3), "
-                    f"qos: {{index: I(9), arp: {{priority_level: I(8), pre_emption_capability: I(1), "
-                    f"pre_emption_vulnerability: I(1)}}}}, ambr: {ambr}, pcc_rule: []}}]}}], "
+                    f"slice: [{{sst: I(1), default_indicator: true, "
+                    f"session: [{session('internet', 9, 8, ambr)}, {session('ims', 5, 1, fast)}]}}], "
                     f"access_restriction_data: I(32), subscriber_status: I(0), operator_determined_barring: I(0), "
                     f"network_access_mode: I(0), subscribed_rau_tau_timer: I(12)}}")
             out.append(f"ops.push({{updateOne: {{filter: {where}, update: {{$set: {sets}, "

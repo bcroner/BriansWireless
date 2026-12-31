@@ -66,7 +66,7 @@ def granted(answer):
     return answer.group(456).group(431).number(421)
 
 
-class Gy(CarrierCase):
+class GyCase(CarrierCase):
     def setUp(self):
         super().setUp()
         self.woken = 0
@@ -87,6 +87,8 @@ class Gy(CarrierCase):
     def used(self, line):
         return self.c.used(self.c.get("lines", line), "data")
 
+
+class Gy(GyCase):
     def test_hello(self):
         p = self.peer()
         self.assertEqual((p.hello.number(268), p.hello.number(258)), (2001, 4))
